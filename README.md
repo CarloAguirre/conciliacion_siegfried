@@ -1,0 +1,227 @@
+# Conciliación bancaria — Siegfried Colombia
+
+**Estado:** levantamiento técnico y funcional para estimación, 14 de diciembre de 2026. No constituye un diseño aprobado ni una implementación productiva.
+
+## 1. Resumen ejecutivo
+
+El objetivo es automatizar la identificación, aplicación y conciliación de pagos de clientes, reduciendo la operación manual de Cartera. El levantamiento identificó cuatro fuentes SAP replicadas en Databricks que cubren la base de lectura. La integración nueva principal propuesta es una interfaz SAP equivalente a F-28, sujeta a confirmar la compensación bancaria y la validación de saldos vigentes. No se presupone el desarrollo de nuevas extracciones SAP.
+
+## 2. Proceso actual y solución propuesta
+
+1. Tesorería obtiene el extracto bancario y lo incorpora a SAP mediante el proceso existente MultiCash; no se propone reemplazarlo.
+2. Cartera consulta movimientos bancarios (FBL3N), identifica el NIT en el texto y busca los códigos SAP del cliente.
+3. El KAM (Key Account Manager) recibe del cliente el soporte de pago (PDF/Excel), con referencias de facturas, importes y descuentos, devoluciones o retenciones declarados. Actualmente se intercambia por correo.
+4. Cartera selecciona partidas abiertas (equivalente a FBL5N / selección en F-28), contrasta el soporte y determina diferencias.
+5. Se contabiliza el recibo DZ y se aplican/compensan partidas. Las diferencias justificadas pueden permanecer abiertas; los cruces posteriores con notas de crédito deben delimitarse.
+6. Se generan reportes de recaudo y se compara con la proyección.
+
+La aplicación propuesta recupera pagos y clientes automáticamente, permite al KAM cargar y validar soportes, extrae datos del documento (IA/OCR opcional), propone el matching por referencia, aplica reglas autorizadas, permite revisión/aprobación de Cartera y envía la contabilización a SAP. El comprobante sigue siendo necesario para conocer la intención de pago: el movimiento bancario y las partidas abiertas no indican por sí solos qué facturas quiso pagar el cliente. La carga directa por el cliente es una alternativa no aprobada.
+
+## 3. Fuentes Databricks
+
+Catálogo y esquema de las fuentes base: `devl_siegfried_col.devl_col`. Los campos a continuación corresponden al levantamiento de esquemas y muestras realizado en conversación; la equivalencia funcional completa con SAP requiere pruebas.
+
+| Tabla | Necesidad | Estado |
+|---|---|---|
+| sap_p1a_bsis | Movimientos de cuentas contables, importe, asignación, texto bancario | Estructura y muestras disponibles |
+| sap_p1a_bsid | Partidas abiertas, referencias, importes y condiciones de pronto pago | Estructura y muestras disponibles |
+| sap_p1a_kna1 | Maestro general SAP, NIT y múltiples códigos de cliente | Estructura y relación NIT–códigos observadas |
+| sap_p1a_knb1 | Datos del cliente por sociedad, condiciones y restricciones contables | Estructura, contenido e historial revisados; complementaria |
+| maestros.mae_clientes | Posible maestro consolidado comercial, KAM, canal o distrito | Pendiente de inspección |
+
+### Campos relevantes
+
+| Fuente | Campos |
+|---|---|
+| BSIS | BUKRS, HKONT, BELNR, GJAHR, BUZEI, BLDAT, BUDAT, VALUT, WRBTR, WAERS, ZUONR, BLART, SGTXT, SHKZG, AUGBL, AUGDT |
+| BSID | BUKRS, KUNNR, BELNR, GJAHR, BUZEI, XBLNR, BLART, WRBTR, WAERS, BLDAT, BUDAT (verificar), ZFBDT, ZTERM, ZBD1P, ZBD2P, ZBD1T, ZBD2T, SHKZG, SGTXT, ZUONR, AUGBL |
+| KNA1 | KUNNR, STCD1, STCD2, NAME1, NAME2, ORT01, REGIO, LOEVM |
+| KNB1 | KUNNR, BUKRS, ZTERM, ZWELS, AKONT, ZAHLS, LOEVM, SPERR |
+
+QSSKZ no se identificó en el esquema KNB1 revisado. No implica ausencia de información de retenciones en SAP. Verificar tablas complementarias y contrato de API con equipo SAP. Los tipos físicos y las claves deben contrastarse antes de implementar.
+
+### ERD lógico de las fuentes
+
+```mermaid
+erDiagram
+    BSIS {
+        string BUKRS
+        string HKONT
+        string BELNR
+        string GJAHR
+        string BUZEI
+        string ZUONR
+        string SGTXT
+        decimal WRBTR
+        string WAERS
+        string BLART
+    }
+    KNA1 {
+        string KUNNR
+        string STCD1
+        string NAME1
+    }
+    BSID {
+        string BUKRS
+        string KUNNR
+        string BELNR
+        string GJAHR
+        string BUZEI
+        string XBLNR
+        decimal WRBTR
+        string WAERS
+        string ZTERM
+        string ZFBDT
+        decimal ZBD1P
+        decimal ZBD2P
+        int ZBD1T
+        int ZBD2T
+    }
+    KNB1 {
+        string KUNNR
+        string BUKRS
+        string ZTERM
+        string AKONT
+        string SPERR
+    }
+    KNA1 ||--o{ BSID : "KUNNR"
+    KNA1 ||--o{ KNB1 : "KUNNR"
+    KNB1 o|--o{ BSID : "KUNNR + BUKRS"
+    BSIS }o..o{ KNA1 : "NIT extraido de SGTXT"
+```
+
+Relaciones lógicas propuestas, no FK físicas verificadas. El NIT no es único por código SAP; normalizar sin perder ceros ni dígito de verificación. Considerar MANDT si existen múltiples mandantes. La identidad documental debe conservar sociedad, ejercicio, documento y posición (y mandante cuando aplique).
+
+## 4. Evidencia de los procesos existentes
+
+- Se observó actualización diaria en los historiales Delta. BSID y KNB1 se actualizan mediante un proceso de carga masiva de datos SAP; las tablas consolidadas de Cartera y Bancos tienen sus propios Jobs.
+- En las cinco fechas revisadas, BSID y dm_cartera presentaron igual cantidad de filas; la última muestra contenía 17.068 partidas abiertas. Los notebooks revisados muestran el uso de datos SAP replicados en ambas consolidaciones.
+- Los movimientos incluyen clases EB, AT y DZ. La clase por sí sola no identifica un pago válido: se observó un AT asociado a IVA. Aplicar cuentas autorizadas, sociedad, signo, estado y reglas de negocio.
+- Se observaron facturas RV y otras clases de partidas abiertas. Confirmar tratamiento de RN, KY, DG, DZ y demás con Cartera/SAP.
+- Existen porcentajes y plazos de pronto pago por partida. Priorizar BSID sobre el valor maestro KNB1; validar fecha base, elegibilidad, moneda, base de descuento y reglas de SAP.
+- El notebook de bancos utiliza un Excel de SharePoint para configuración; no se observó que este archivo aporte los movimientos bancarios. El origen técnico de la réplica SAP y su autonomía siguen por confirmar. El historial indica ejecuciones recurrentes, no prueba programación autónoma.
+- Las tablas consolidadas tesoreria.dm_cartera y tesoreria.estado_bancos son útiles para reportes, pero no exponen todos los identificadores y campos de la réplica original. Se propone leer las tablas base.
+- No se pudo consultar el linaje de system.access por permisos; un Job de Cartera no fue accesible directamente. Se usaron historiales y notebooks exportados. La búsqueda de rutinas SQL relacionadas con F-28 no devolvió filas; no demuestra inexistencia de una API.
+
+## 5. Arquitectura propuesta
+
+```mermaid
+flowchart TD
+    T[Tesoreria / MultiCash existente] --> SAP[SAP]
+    SAP --> R[Replica existente en Databricks]
+    R --> B[BSIS - movimientos]
+    R --> C[KNA1 - identidad]
+    R --> P[BSID - partidas]
+    R --> K[KNB1 - condiciones]
+    B --> M[Motor de conciliacion]
+    C --> M
+    P --> M
+    K --> M
+    S[KAM - soporte PDF o Excel] --> M
+    G[Reglas autorizadas] --> M
+    M --> A[Revision y aprobacion de Cartera]
+    A --> V[Validacion vigente en SAP]
+    V --> F[Interfaz equivalente a F-28]
+    F --> SAP
+    R --> D[Consolidaciones y reportes existentes]
+```
+
+Databricks como lectura masiva (SQL Warehouse, identidad de servicio, mínimo privilegio); persistencia operativa propuesta en PostgreSQL o Lakebase según infraestructura aprobada; SAP permanece sistema oficial contable. No se propone escribir en tablas replicadas ni reemplazar los Jobs existentes. No se ha identificado necesidad de escritura en SharePoint para los dos flujos analizados; confirmar consumidores y dependencias.
+
+## 6. Modelo operativo preliminar
+
+```mermaid
+erDiagram
+    PAGO_BANCARIO ||--o{ CONCILIACION : origina
+    CONCILIACION ||--o{ CONCILIACION_CLIENTE : incluye
+    CLIENTE_SAP ||--o{ CONCILIACION_CLIENTE : identifica
+    CONCILIACION ||--o{ SOPORTE_PAGO : respalda
+    SOPORTE_PAGO ||--o{ SOPORTE_DETALLE : declara
+    CONCILIACION ||--o{ CONCILIACION_DETALLE : aplica
+    PARTIDA_ABIERTA ||--o{ CONCILIACION_DETALLE : referencia
+    CONCILIACION_DETALLE ||--o{ AJUSTE : desglosa
+    CODIGO_RESIDUAL o|--o{ AJUSTE : clasifica
+    REGLA_VERSION o|--o{ AJUSTE : justifica
+    CONCILIACION ||--o{ INTENTO_CONTABILIZACION : registra
+    CONCILIACION ||--o{ EVENTO_AUDITORIA : traza
+```
+
+| Entidad propuesta | Responsabilidad |
+|---|---|
+| PAGO_BANCARIO | Identidad SAP, cuenta, asignación, monto, moneda, fecha, texto y estado |
+| CLIENTE_SAP | Referencia a código SAP y NIT |
+| CONCILIACION_CLIENTE | Permitir varios códigos de un mismo cliente dentro del proceso |
+| SOPORTE_PAGO / SOPORTE_DETALLE | Archivo, hash, origen, referencias y valores declarados |
+| PARTIDA_ABIERTA | Referencia documental SAP y snapshot al momento de decidir |
+| CONCILIACION / DETALLE | Estado, importe, partidas seleccionadas y aplicación |
+| AJUSTE / CODIGO_RESIDUAL / REGLA_VERSION | Descuentos, retenciones, devoluciones, acuerdos y diferencias con trazabilidad de reglas |
+| INTENTO_CONTABILIZACION | Clave de idempotencia, solicitud, respuesta, documento SAP y estado |
+| EVENTO_AUDITORIA | Usuario, fecha, acción, versiones y aprobaciones |
+
+Modelo conceptual, no obliga a replicar físicamente maestros ni partidas completas. La cardinalidad de pagos y soportes debe validarse; impedir doble aplicación concurrente. Usar decimales exactos y moneda, no floats.
+
+## 7. Contrato SAP pendiente (equivalente a F-28)
+
+Solicitar al equipo SAP una interfaz soportada para contabilización de pago con aplicación/compensación, no únicamente creación de documento contable. REST/OData preferible si disponible; RFC/BAPI u otra alternativa soportada por SAP sujeto a evaluación.
+
+- Cabecera: sociedad, fechas documento/contabilización/valor, clase DZ, moneda, referencia, texto, cuenta bancaria, importe, asignación.
+- Partidas: código cliente, sociedad, ejercicio, documento, posición, importe aplicado, descuentos, retenciones y residual con código/texto según corresponda.
+- Resultado: estado, número de documento, sociedad, ejercicio, documentos de compensación, mensajes estructurados.
+- Confirmar si la compensación banco–DZ requiere una operación separada y si SAP valida/recalcula descuentos y retenciones.
+- Validación de partidas vigentes antes de contabilizar, prevención de doble envío, idempotencia, consulta de resultado tras timeout, reversión y auditoría.
+- Ambientes QA, identidad técnica, autenticación, conectividad, permisos y contrato de errores.
+- No se ha confirmado una API existente. La ausencia de rutinas SQL no demuestra que no exista fuera de Databricks.
+
+## 8. Pendientes de negocio e integración
+
+| Pendiente | Criterio de cierre |
+|---|---|
+| API F-28 | Contrato probado en QA con pago, aplicación, residual y compensación |
+| Vigencia de saldos | SLA de réplica acordado; validación en tiempo real si necesaria |
+| Filtros de movimientos | Cuentas, clases, sociedad, signo y estado aprobados; comparar contra FBL3N |
+| Partidas | Comparar casos reales contra FBL5N/F-28; verificar signos, escalas monetarias, fechas y claves |
+| Maestro comercial | Inspeccionar maestros.mae_clientes y verificar cliente–KAM, distrito, canal y origen |
+| Acuerdos comerciales | Fuente oficial, vigencia, prioridad, autorizaciones; parametrizar solo si corresponde |
+| Retenciones | Fuente oficial, tipos, bases, umbrales, tasas y responsable de cálculo |
+| Códigos residuales | Catálogo oficial; notebook interpreta prefijos 01–14 y otros como 99; 02 devoluciones y 04 acuerdos mencionados, confirmar definición completa |
+| Ingesta y SharePoint | Confirmar origen, automatización y continuidad sin intervención de Cartera |
+| Reportes | Alcance de recibos, recaudo diario, proyección mensual y cruces posteriores |
+| Seguridad | Gestionar secretos fuera del código, rotar credenciales expuestas, permisos mínimos y auditoría |
+
+## 9. Consultas de verificación de solo lectura
+
+Ejecutar en Databricks SQL o notebook SQL (agregar %sql solo cuando corresponda).
+
+```sql
+DESCRIBE TABLE devl_siegfried_col.maestros.mae_clientes;
+DESCRIBE HISTORY devl_siegfried_col.maestros.mae_clientes LIMIT 5;
+
+DESCRIBE TABLE devl_siegfried_col.devl_col.sap_p1a_bsis;
+DESCRIBE TABLE devl_siegfried_col.devl_col.sap_p1a_bsid;
+DESCRIBE TABLE devl_siegfried_col.devl_col.sap_p1a_kna1;
+DESCRIBE TABLE devl_siegfried_col.devl_col.sap_p1a_knb1;
+
+SELECT BLART, COUNT(*) AS cantidad
+FROM devl_siegfried_col.devl_col.sap_p1a_bsis
+GROUP BY BLART;
+
+SELECT BLART, COUNT(*) AS cantidad
+FROM devl_siegfried_col.devl_col.sap_p1a_bsid
+GROUP BY BLART;
+
+SELECT ZTERM, ZBD1P, ZBD2P, ZBD1T, ZBD2T, COUNT(*) AS cantidad
+FROM devl_siegfried_col.devl_col.sap_p1a_bsid
+WHERE BLART = 'RV'
+GROUP BY ZTERM, ZBD1P, ZBD2P, ZBD1T, ZBD2T;
+
+SELECT routine_schema, routine_name, routine_type
+FROM devl_siegfried_col.information_schema.routines
+WHERE LOWER(routine_name) RLIKE
+  'sap|f28|f_28|bapi|payment|pago|recaudo|clearing|compens|contabil';
+```
+
+## 10. Conclusión para estimación
+
+Cuatro fuentes base disponibles; KNB1 es complementaria y el maestro comercial todavía no está validado. Presupuestar una integración principal de escritura SAP, con contingencia para consulta vigente y compensación separada si el contrato lo exige. Mantener explícitos los pendientes funcionales y no asumir que los datos replicados son suficientes para contabilizar sin controles de vigencia.
+
+Documento consolidado a partir del levantamiento de diciembre de 2026, inventario de tablas, historiales Delta, notebooks y resultados de consultas compartidos durante el análisis. Por tratarse de un repositorio público, no se incluyen archivos originales, credenciales, datos individuales de clientes, identificadores de infraestructura ni enlaces internos. Las decisiones de arquitectura y modelo operativo son propuestas para revisión.
