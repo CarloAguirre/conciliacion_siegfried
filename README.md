@@ -27,7 +27,7 @@ Catálogo y esquema de las fuentes base: `devl_siegfried_col.devl_col`. Los camp
 | sap_p1a_bsid | Partidas abiertas, referencias, importes y condiciones de pronto pago | Estructura y muestras disponibles |
 | sap_p1a_kna1 | Maestro general SAP, NIT y múltiples códigos de cliente | Estructura y relación NIT–códigos observadas |
 | sap_p1a_knb1 | Datos del cliente por sociedad, condiciones y restricciones contables | Estructura, contenido e historial revisados; complementaria |
-| maestros.mae_clientes | Posible maestro consolidado comercial, KAM, canal o distrito | Pendiente de inspección |
+| maestros.mae_clientes | Maestro comercial complementario: responsable, canal y región | Cruce normalizado 408/421; responsable único 236/421; ver sección 11 |
 
 ### Campos relevantes
 
@@ -84,6 +84,12 @@ erDiagram
         string AKONT
         string SPERR
     }
+    MAE_CLIENTES {
+        string id_cliente
+        string nit_sap
+        string ENCARGADO_COMERCIAL
+    }
+    KNA1 }o..o{ MAE_CLIENTES : "codigo normalizado"
     KNA1 ||--o{ BSID : "KUNNR"
     KNA1 ||--o{ KNB1 : "KUNNR"
     KNB1 o|--o{ BSID : "KUNNR + BUKRS"
@@ -117,6 +123,8 @@ flowchart TD
     C --> M
     P --> M
     K --> M
+    R --> MC[mae_clientes - maestro comercial]
+    MC --> M
     S[KAM - soporte PDF o Excel] --> M
     G[Reglas autorizadas] --> M
     M --> A[Revision y aprobacion de Cartera]
@@ -180,7 +188,7 @@ Solicitar al equipo SAP una interfaz soportada para contabilización de pago con
 | Vigencia de saldos | SLA de réplica acordado; validación en tiempo real si necesaria |
 | Filtros de movimientos | Cuentas, clases, sociedad, signo y estado aprobados; comparar contra FBL3N |
 | Partidas | Comparar casos reales contra FBL5N/F-28; verificar signos, escalas monetarias, fechas y claves |
-| Maestro comercial | Inspeccionar maestros.mae_clientes y verificar cliente–KAM, distrito, canal y origen |
+| Maestro comercial | Cruce normalizado validado; confirmar rol KAM, identidad, periodicidad y gestión de excepciones (sección 11) |
 | Acuerdos comerciales | Fuente oficial, vigencia, prioridad, autorizaciones; parametrizar solo si corresponde |
 | Retenciones | Fuente oficial, tipos, bases, umbrales, tasas y responsable de cálculo |
 | Códigos residuales | Catálogo oficial; notebook interpreta prefijos 01–14 y otros como 99; 02 devoluciones y 04 acuerdos mencionados, confirmar definición completa |
@@ -222,6 +230,85 @@ WHERE LOWER(routine_name) RLIKE
 
 ## 10. Conclusión para estimación
 
-Cuatro fuentes base disponibles; KNB1 es complementaria y el maestro comercial todavía no está validado. Presupuestar una integración principal de escritura SAP, con contingencia para consulta vigente y compensación separada si el contrato lo exige. Mantener explícitos los pendientes funcionales y no asumir que los datos replicados son suficientes para contabilizar sin controles de vigencia.
+Cuatro fuentes SAP base disponibles; KNB1 es complementaria. Se incorpora mae_clientes como quinta fuente comercial, con cobertura parcial de responsables (sección 11). Presupuestar una integración principal de escritura SAP, con contingencia para consulta vigente y compensación separada si el contrato lo exige. Mantener explícitos los pendientes funcionales y no asumir que los datos replicados son suficientes para contabilizar sin controles de vigencia.
 
 Documento consolidado a partir del levantamiento de diciembre de 2026, inventario de tablas, historiales Delta, notebooks y resultados de consultas compartidos durante el análisis. Por tratarse de un repositorio público, no se incluyen archivos originales, credenciales, datos individuales de clientes, identificadores de infraestructura ni enlaces internos. Las decisiones de arquitectura y modelo operativo son propuestas para revisión.
+
+
+## 11. Validación del maestro comercial (14 de diciembre de 2026)
+
+Se incorpora `devl_siegfried_col.maestros.mae_clientes` como quinta fuente complementaria, con cobertura parcial para asignación comercial.
+
+### Relación y cobertura
+
+El cruce directo de `BSID.KUNNR` con `mae_clientes.id_cliente` encontró solo 1 de 421 códigos de clientes con partidas abiertas en CO1B/CO1E. Al normalizar espacios y ceros iniciales, se obtuvieron 408 coincidencias (96,91%) y 13 sin coincidencia. Conservar los códigos originales para las operaciones SAP; utilizar la normalización solo como clave de comparación y comprobar colisiones.
+
+| Indicador | Cantidad | % sobre 421 |
+|---|---:|---:|
+| Códigos de cliente en cartera | 421 | 100% |
+| Encontrados en maestro comercial | 408 | 96,91% |
+| Sin coincidencia en maestro | 13 | 3,09% |
+| Responsable comercial único | 236 | 56,06% |
+| Múltiples responsables | 4 | 0,95% |
+| Sin responsable válido (incluye los 13 sin coincidencia) | 181 | 42,99% |
+
+Los conteos corresponden a códigos de cliente distintos normalizados, no necesariamente a NIT únicos ni a pagos. Entre los 408 códigos encontrados, 168 carecen de responsable válido. Se excluyeron valores vacíos, VENTAS DE GERENCIA y CLIENTES INACTIVOS; confirmar otros valores genéricos con negocio.
+
+### Campos y responsabilidad
+
+- `id_cliente`: relación lógica con KUNNR.
+- `nit_sap`, `NIT`: identificación tributaria; verificar equivalencia y normalización.
+- `ENCARGADO_COMERCIAL`: candidato a KAM; equivalencia funcional y mapeo a identidad de usuario pendientes.
+- `PAGADOR`, `ID_DESTINATARIO`, `RAZON_SOCIAL`, `ENCARGADO_REGIONAL`, `COORDINADOR`, `DES_CANAL`, `REGION`, `GRUPO`, `CLASIFICACION_DE_CLIENTE`: contexto comercial.
+- Última escritura observada en la revisión del historial: 7 de diciembre de 2026; no se identificó un Job automático ni se confirmó su periodicidad.
+
+### Asignación propuesta
+
+- Responsable único: candidato a asignación automática, previa confirmación del rol KAM y su identidad.
+- Múltiples responsables: resolución manual por Cartera o mediante reglas comerciales aprobadas.
+- Sin responsable: cola de asignación manual o matriz complementaria administrada por Cartera.
+- Si un NIT agrupa varios códigos SAP con responsables distintos, resolver la asignación a nivel de pago y soporte antes de notificar. No asumir que 56,06% de los pagos se asignarán automáticamente.
+
+```mermaid
+flowchart LR
+    B[BSIS - pago bancario] -->|NIT extraido| K[KNA1 - cliente SAP]
+    K -->|KUNNR| P[BSID - partidas abiertas]
+    K -->|KUNNR| C[KNB1 - condiciones por sociedad]
+    K -->|Codigo normalizado| M[maestros.mae_clientes - responsable comercial]
+    M --> U{Responsable unico y validado}
+    U -->|Si| A[Asignacion automatica candidata]
+    U -->|No| R[Revision y asignacion por Cartera]
+```
+
+### Consulta reproducible de cobertura
+
+```sql
+WITH cartera AS (
+    SELECT DISTINCT
+        REGEXP_REPLACE(TRIM(CAST(KUNNR AS STRING)), '^0+', '') AS codigo
+    FROM devl_siegfried_col.devl_col.sap_p1a_bsid
+    WHERE BUKRS IN ('CO1B', 'CO1E')
+),
+maestro AS (
+    SELECT
+        REGEXP_REPLACE(TRIM(CAST(id_cliente AS STRING)), '^0+', '') AS codigo,
+        COUNT(DISTINCT CASE
+            WHEN TRIM(ENCARGADO_COMERCIAL) <> ''
+             AND UPPER(TRIM(ENCARGADO_COMERCIAL)) NOT IN (
+                 'VENTAS DE GERENCIA', 'CLIENTES INACTIVOS'
+             )
+            THEN UPPER(TRIM(ENCARGADO_COMERCIAL))
+        END) AS responsables
+    FROM devl_siegfried_col.maestros.mae_clientes
+    GROUP BY 1
+)
+SELECT COUNT(*) AS total_clientes,
+       COUNT_IF(m.codigo IS NOT NULL) AS en_maestro,
+       COUNT_IF(m.responsables = 1) AS con_responsable,
+       COUNT_IF(m.responsables > 1) AS multiples_responsables,
+       COUNT_IF(COALESCE(m.responsables, 0) = 0) AS sin_responsable
+FROM cartera c
+LEFT JOIN maestro m ON c.codigo = m.codigo;
+```
+
+Pendientes: confirmar que ENCARGADO_COMERCIAL corresponde al KAM, frecuencia y origen del maestro, reglas para pagadores/destinatarios, identidad de usuarios y tratamiento de excepciones. La quinta fuente complementa, no sustituye, KNA1.
