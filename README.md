@@ -1,6 +1,6 @@
 # Conciliación bancaria — Siegfried Colombia
 
-**Estado:** levantamiento técnico y funcional para estimación, 14 de diciembre de 2026. No constituye un diseño aprobado ni una implementación productiva.
+**Estado:** levantamiento técnico y funcional para estimación, 14 de diciembre de 2026. Columnas y tipos físicos verificados el 31 de diciembre de 2026. No constituye un diseño aprobado ni una implementación productiva.
 
 ## 1. Resumen ejecutivo
 
@@ -34,13 +34,40 @@ Catálogo y esquema de las fuentes base: `devl_siegfried_col.devl_col`. Los camp
 | Fuente | Campos |
 |---|---|
 | BSIS | BUKRS, HKONT, BELNR, GJAHR, BUZEI, BLDAT, BUDAT, VALUT, WRBTR, WAERS, ZUONR, BLART, SGTXT, SHKZG, AUGBL, AUGDT |
-| BSID | BUKRS, KUNNR, BELNR, GJAHR, BUZEI, XBLNR, BLART, WRBTR, WAERS, BLDAT, BUDAT (verificar), ZFBDT, ZTERM, ZBD1P, ZBD2P, ZBD1T, ZBD2T, SHKZG, SGTXT, ZUONR, AUGBL |
+| BSID | BUKRS, KUNNR, BELNR, GJAHR, BUZEI, XBLNR, BLART, WRBTR, WAERS, BLDAT, BUDAT, ZFBDT, ZTERM, ZBD1P, ZBD2P, ZBD1T, ZBD2T, SHKZG, SGTXT, ZUONR, AUGBL |
 | KNA1 | KUNNR, STCD1, STCD2, NAME1, NAME2, ORT01, REGIO, LOEVM |
 | KNB1 | KUNNR, BUKRS, ZTERM, ZWELS, AKONT, ZAHLS, LOEVM, SPERR |
 
-QSSKZ no se identificó en el esquema KNB1 revisado. No implica ausencia de información de retenciones en SAP. Verificar tablas complementarias y contrato de API con equipo SAP. Los tipos físicos y las claves deben contrastarse antes de implementar.
+QSSKZ no existe en KNB1, pero sí en BSIS y BSID. Falta confirmar si llega con datos y verificar el contrato de API con el equipo SAP.
+
+### Tipos físicos verificados (31 de diciembre de 2026)
+
+Obtenidos de `information_schema.columns`. Todas las columnas admiten nulos: la réplica no declara llaves obligatorias.
+
+| Tabla | Columnas totales | Tipos de los campos relevantes |
+|---|---:|---|
+| sap_p1a_bsis | 108 | `string`: MANDT, BUKRS, HKONT, GJAHR, BUZEI, BLDAT, BUDAT, VALUT, WRBTR, DMBTR, WAERS, ZUONR, BLART, SGTXT, SHKZG, AUGBL, AUGDT, QSSKZ; `bigint`: BELNR |
+| sap_p1a_bsid | 208 | `int`: MANDT, BELNR, GJAHR, BUZEI, ZBD1P, ZBD2P, ZBD1T, ZBD2T, HKONT; `string`: BUKRS, KUNNR, XBLNR, BLART, WAERS, ZTERM, SHKZG, SGTXT, ZUONR, AUGBL, AUGDT, QSSKZ; `double`: WRBTR, DMBTR; `date`: BLDAT, BUDAT, ZFBDT |
+| sap_p1a_kna1 | 165 | `string`: MANDT, KUNNR, STCD1, STCD2, NAME1, NAME2, ORT01, REGIO, LOEVM |
+| sap_p1a_knb1 | 82 | `int`: MANDT; `string`: KUNNR, BUKRS, ZTERM, ZWELS, AKONT, ZAHLS, LOEVM, SPERR |
+| mae_clientes | 23 | `string`: id_cliente, nit_sap, NIT, ENCARGADO_COMERCIAL, PAGADOR, ID_DESTINATARIO, RAZON_SOCIAL |
+
+Consecuencias para quien lea estas tablas:
+
+- **Importes.** En BSIS, `WRBTR` y `DMBTR` son texto: convertir a decimal exacto y rechazar lo que no convierta; confirmar antes el formato (separadores y signo). En BSID son `double`: convertir a decimal con la escala de la moneda y no sumar en punto flotante.
+- **Fechas.** En BSIS son texto; en BSID, `BLDAT`, `BUDAT` y `ZFBDT` son `date`. Confirmar el formato del texto y tratar `00000000` y vacío como nulo.
+- **Número de documento.** `BELNR` es numérico en ambas tablas, así que la réplica ya no conserva los ceros iniciales. Para mostrarlo o enviarlo a SAP, completar a 10 dígitos. En BSID es `int`, que llega solo hasta 2.147.483.647: comprobar que no falten documentos con numeración mayor.
+- **Uniones entre BSIS y BSID.** `MANDT`, `HKONT`, `GJAHR` y `BUZEI` son texto en BSIS y enteros en BSID; normalizar ambos lados.
+- **Pronto pago.** `ZBD1P` y `ZBD2P` son enteros. Un porcentaje con decimales (por ejemplo, 2,5) no cabe en ese tipo: contrastar con SAP antes de calcular descuentos.
+- **Llave candidata.** `MANDT + BUKRS + GJAHR + BELNR + BUZEI`. Falta comprobar en los datos que no se repita ni traiga nulos.
+
+### Capa intermedia prevista
+
+Entre estas tablas y la aplicación habrá un datalake alimentado por jobs propios. Su esquema aún no está definido. La aplicación debe depender de un contrato propio, con catálogo, esquema, tabla y columnas configurables, y no directamente de las tablas replicadas. Conviene resolver las conversiones anteriores en esos jobs. Los jobs y las tablas actuales no se modifican.
 
 ### ERD lógico de las fuentes
+
+Los tipos de este diagrama son los lógicos esperados; los físicos están en la tabla anterior.
 
 ```mermaid
 erDiagram
@@ -96,7 +123,7 @@ erDiagram
     BSIS }o..o{ KNA1 : "NIT extraido de SGTXT"
 ```
 
-Relaciones lógicas propuestas, no FK físicas verificadas. El NIT no es único por código SAP; normalizar sin perder ceros ni dígito de verificación. Considerar MANDT si existen múltiples mandantes. La identidad documental debe conservar sociedad, ejercicio, documento y posición (y mandante cuando aplique).
+Relaciones lógicas propuestas, no FK físicas verificadas. El NIT no es único por código SAP; normalizar sin perder ceros ni dígito de verificación. MANDT existe en las cuatro tablas SAP; incluirlo en la llave. La identidad documental debe conservar mandante, sociedad, ejercicio, documento y posición.
 
 ## 4. Evidencia de los procesos existentes
 
